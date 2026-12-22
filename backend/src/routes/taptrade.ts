@@ -55,6 +55,24 @@ function uid(req: Request): string {
   return String((req as any).userId || '');
 }
 
+async function blockedUserIds(userId: string): Promise<Set<string>> {
+  const ids = new Set<string>();
+  if (!userId) return ids;
+  const { data, error } = await supabase
+    .from('user_blocks')
+    .select('blocker_id, blocked_id')
+    .or(`blocker_id.eq.${userId},blocked_id.eq.${userId}`);
+  if (error) {
+    // Table missing (before migration 001) or a hiccup: hide nobody rather than break the app
+    console.warn('[Safety] blockedUserIds failed:', error.message);
+    return ids;
+  }
+  for (const row of data || []) {
+    ids.add(String(row.blocker_id === userId ? row.blocked_id : row.blocker_id));
+  }
+  return ids;
+}
+
 async function fetchUserById(userId: string) {
   const { data, error } = await supabase
     .from('users')
@@ -2205,7 +2223,8 @@ router.get('/api/trade/api/nearby-users/', requireAuth, async (req: Request, res
       const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
       return R * c; // Distance in km
     }
-
+    
+    const blocked = await blockedUserIds(userId);
     // Build matching products array
     const matchingProducts: any[] = [];
     const alreadyLikedProducts: any[] = []; // Products user already liked (for fallback)
@@ -2213,6 +2232,7 @@ router.get('/api/trade/api/nearby-users/', requireAuth, async (req: Request, res
 
     for (const userProduct of userProducts) {
       for (const otherProduct of otherProducts) {
+                if (blocked.has(String((otherProduct as any).user_id))) continue;
         const otherUser = (otherProduct as any).users;
 
         // Skip if other user doesn't have location
@@ -3652,8 +3672,13 @@ router.get('/api/matches/', requireAuth, async (req: Request, res: Response) => 
       });
     }
 
+    // Phase B: hide chats with anyone either side has blocked
+    const blocked = await blockedUserIds(userId);
+    const visibleMatches = (matches || []).filter((m: any) =>
+      !blocked.has(String(m.user1_id === userId ? m.user2_id : m.user1_id)));
+
     // Transform matches to include the "other" user's info
-    const transformedMatches = await Promise.all((matches || []).map(async (match: any) => {
+    const transformedMatches = await Promise.all(visibleMatches.map(async (match: any) => {
       const isUser1 = match.user1_id === userId;
       const otherUser = isUser1 ? match.user2 : match.user1;
       const myProduct = isUser1 ? match.user1_product : match.user2_product;
@@ -3794,6 +3819,10 @@ router.get('/api/matches/:matchId', requireAuth, async (req: Request, res: Respo
         message: 'Match not found'
       });
     }
+        const otherIdForBlock = match.user1_id === userId ? match.user2_id : match.user1_id;
+    if ((await blockedUserIds(userId)).has(String(otherIdForBlock))) {
+      return res.status(404).json({ success: false, message: 'Match not found' });
+    }
 
     // Determine other user and unread count
     const isUser1 = match.user1_id === userId;
@@ -3874,6 +3903,11 @@ router.get('/api/matches/:matchId/messages/', requireAuth, async (req: Request, 
       });
     }
 
+        // Phase B: no chat between blocked users
+    const otherForRead = match.user1_id === userId ? match.user2_id : match.user1_id;
+    if ((await blockedUserIds(userId)).has(String(otherForRead))) {
+      return res.status(404).json({ success: false, message: 'Match not found or access denied' });
+    }
     // Get messages
     const { data: messages, error } = await supabase
       .from('messages')
@@ -3944,6 +3978,10 @@ router.post('/api/matches/:matchId/messages/', requireAuth, async (req: Request,
     // Determine receiver (the other user in the match)
     const receiverId = match.user1_id === userId ? match.user2_id : match.user1_id;
 
+    // Phase B: no messages between blocked users
+    if ((await blockedUserIds(userId)).has(String(receiverId))) {
+      return res.status(403).json({ success: false, message: "You can't send messages in this chat." });
+    }
     // Insert message
     const { data: message, error } = await supabase
       .from('messages')
@@ -4160,6 +4198,133 @@ router.post('/api/test/notification', requireAuth, async (req: Request, res: Res
       error: error.message
     });
   }
+});
+
+// ==================== Safety: block & report (Phase B) ====================
+
+const REPORT_REASONS = ['spam', 'scam', 'inappropriate', 'offensive', 'prohibited_item', 'harassment', 'other'] as const;
+
+const blockSchema = z.object({ user_id: z.string().min(1) });
+
+const reportSchema = z.object({
+  reported_user_id: z.string().min(1).optional(),
+  product_id: z.coerce.number().int().positive().optional(),
+  match_id: z.coerce.number().int().positive().optional(),
+  reason: z.enum(REPORT_REASONS),
+  details: z.string().trim().max(1000).optional(),
+  also_block: z.boolean().optional(),
+}).refine((d) => d.reported_user_id || d.product_id, {
+  message: 'reported_user_id or product_id is required',
+});
+
+async function insertBlock(blockerId: string, blockedId: string) {
+  return supabase
+    .from('user_blocks')
+    .upsert({ blocker_id: blockerId, blocked_id: blockedId }, { onConflict: 'blocker_id,blocked_id', ignoreDuplicates: true });
+}
+
+// Block a user: both sides stop seeing each other's products, chats and messages
+router.post('/api/safety/block/', requireAuth, async (req: Request, res: Response) => {
+  const userId = uid(req);
+  const parsed = blockSchema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ success: false, message: 'user_id is required' });
+  const blockedId = parsed.data.user_id;
+  if (blockedId === userId) return res.status(400).json({ success: false, message: "You can't block yourself" });
+
+  const { error } = await insertBlock(userId, blockedId);
+  if (error) {
+    console.error('[Safety] block failed:', error);
+    return res.status(500).json({ success: false, message: 'Failed to block user' });
+  }
+  return res.json({ success: true, message: 'User blocked' });
+});
+
+// Unblock (only blocks I made)
+router.post('/api/safety/unblock/', requireAuth, async (req: Request, res: Response) => {
+  const userId = uid(req);
+  const parsed = blockSchema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ success: false, message: 'user_id is required' });
+
+  const { error } = await supabase
+    .from('user_blocks')
+    .delete()
+    .eq('blocker_id', userId)
+    .eq('blocked_id', parsed.data.user_id);
+  if (error) {
+    console.error('[Safety] unblock failed:', error);
+    return res.status(500).json({ success: false, message: 'Failed to unblock user' });
+  }
+  return res.json({ success: true, message: 'User unblocked' });
+});
+
+// Users I blocked (for the "Blocked users" screen)
+router.get('/api/safety/blocked/', requireAuth, async (req: Request, res: Response) => {
+  const userId = uid(req);
+  const { data, error } = await supabase
+    .from('user_blocks')
+    .select('blocked_id, created_at, blocked:blocked_id (id, username, first_name, last_name, image)')
+    .eq('blocker_id', userId)
+    .order('created_at', { ascending: false });
+  if (error) {
+    console.error('[Safety] blocked list failed:', error);
+    return res.status(500).json({ success: false, message: 'Failed to load blocked users' });
+  }
+  const list = (data || []).map((row: any) => ({
+    user_id: row.blocked_id,
+    username: row.blocked?.username ?? null,
+    first_name: row.blocked?.first_name ?? null,
+    last_name: row.blocked?.last_name ?? null,
+    image: row.blocked?.image ?? null,
+    blocked_at: row.created_at,
+  }));
+  return res.json({ success: true, message: 'OK', data: list });
+});
+
+// Report a user and/or a listing; optionally block in the same step
+router.post('/api/safety/report/', requireAuth, async (req: Request, res: Response) => {
+  const userId = uid(req);
+  const parsed = reportSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ success: false, message: parsed.error.issues[0]?.message || 'Invalid report' });
+  }
+  const r = parsed.data;
+
+  // A listing report: find its owner
+  let reportedUserId: string | null = r.reported_user_id ?? null;
+  if (!reportedUserId && r.product_id) {
+    const { data: product } = await supabase
+      .from('products')
+      .select('user_id')
+      .eq('id', r.product_id)
+      .maybeSingle();
+    reportedUserId = product?.user_id ? String(product.user_id) : null;
+  }
+  if (reportedUserId === userId) {
+    return res.status(400).json({ success: false, message: "You can't report yourself" });
+  }
+
+  const { error } = await supabase.from('user_reports').insert({
+    reporter_id: userId,
+    reported_user_id: reportedUserId,
+    product_id: r.product_id ?? null,
+    match_id: r.match_id ?? null,
+    reason: r.reason,
+    details: r.details || null,
+  });
+  if (error) {
+    console.error('[Safety] report failed:', error);
+    return res.status(500).json({ success: false, message: 'Failed to send report' });
+  }
+
+  let blocked = false;
+  if (r.also_block && reportedUserId) {
+    const { error: blockError } = await insertBlock(userId, reportedUserId);
+    if (blockError) console.error('[Safety] block after report failed:', blockError);
+    else blocked = true;
+  }
+
+  console.log(`[Safety] report: reason=${r.reason} user=${reportedUserId} product=${r.product_id ?? '-'} blocked=${blocked}`);
+  return res.json({ success: true, message: 'Report received', blocked });
 });
 
 export default router;
