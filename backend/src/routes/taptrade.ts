@@ -10,7 +10,7 @@ import supabase from '../services/supabaseClient';
 import { ok } from '../utils/respond';
 import { requireAuth, signUserToken } from '../utils/jwt';
 import { logger } from '../utils/logger';
-import { uploadImageToStorage } from '../utils/imageUpload';
+import { uploadImageToStorage, deleteImageFromStorage, isStorageUrl } from '../utils/imageUpload';
 import {
   sendMatchNotification,
   sendMessageNotification,
@@ -18,6 +18,7 @@ import {
   sendTradeConfirmationNeededNotification
 } from '../services/pushNotificationService';
 import * as unoSendService from '../services/unoSendService';
+import * as admin from 'firebase-admin';
 // @ts-ignore - Module resolution in sandbox environment
 import type { Request, Response } from 'express';
 
@@ -40,6 +41,33 @@ type MulterFile = {
 };
 
 const router = Router();
+const lastSeenWrite = new Map<string, number>();
+const SEEN_WRITE_EVERY_MS = 60 * 60 * 1000;
+
+router.use((req: Request, res: Response, next) => {
+  res.on('finish', () => {
+    const id = uid(req);                       // set by requireAuth; empty for public routes
+    if (!id || res.statusCode >= 400) return;
+    const now = Date.now();
+    if (now - (lastSeenWrite.get(id) ?? 0) < SEEN_WRITE_EVERY_MS) return;
+    lastSeenWrite.set(id, now);
+    markUserActive(id).catch((err) => console.error('[Activity] failed:', err?.message));
+  });
+  next();
+});
+
+async function markUserActive(userId: string): Promise<void> {
+  await supabase.from('users').update({ last_active_at: new Date().toISOString() }).eq('id', userId);
+
+  // 'inactive' is only ever set by the inactivity job, so it is safe to undo here
+  const { data } = await supabase
+    .from('products')
+    .update({ status: 'active' })
+    .eq('user_id', userId)
+    .eq('status', 'inactive')
+    .select('id');
+  if (data?.length) console.log(`[Activity] reactivated ${data.length} product(s) for user=${userId}`);
+}
 const upload = multer({
   storage: multer.memoryStorage(),
   limits: {
@@ -1088,11 +1116,71 @@ router.get('/api/user/check-user/', async (req: Request, res: Response) => {
   return res.json({ success: true, message: 'OK', exists: !!data });
 });
 
+/** products.images may be a real array, a JSON string, or a single URL. */
+function toUrlList(value: unknown): string[] {
+  if (Array.isArray(value)) return value.filter((v): v is string => typeof v === 'string');
+  if (typeof value === 'string' && value.length > 0) {
+    try {
+      const parsed = JSON.parse(value);
+      return Array.isArray(parsed) ? parsed.filter((v): v is string => typeof v === 'string') : [];
+    } catch {
+      return [value];
+    }
+  }
+  return [];
+}
+
+// B6: full account deletion (App Store / Play: deleting an account must delete its data)
 router.delete('/api/user/delete/', requireAuth, async (req: Request, res: Response) => {
   const userId = uid(req);
-  const { error } = await supabase.from('users').delete().eq('id', userId);
-  if (error) return res.status(500).json({ success: false, message: 'Failed to delete user' });
-  return res.json({ success: true, message: 'Deleted' });
+  try {
+    const { data: user } = await supabase.from('users').select('*').eq('id', userId).maybeSingle();
+    if (!user) return res.status(404).json({ success: false, message: 'User not found' });
+
+    // 1. Collect photo files before the rows disappear (files don't cascade)
+    const { data: products } = await supabase
+      .from('products')
+      .select('image, images')
+      .eq('user_id', userId);
+    const photoUrls = new Set<string>();
+    for (const p of products || []) {
+      for (const candidate of [(p as any).image, ...toUrlList((p as any).images)]) {
+        if (typeof candidate === 'string' && isStorageUrl(candidate)) photoUrls.add(candidate);
+      }
+    }
+
+    // 2. The account itself. Cascades remove products, matches, messages, trade requests,
+    //    preferences, interests, blocks, and likes/passes (migration 002).
+    const { error } = await supabase.from('users').delete().eq('id', userId);
+    if (error) {
+      console.error('[Account] delete failed:', error);
+      return res.status(500).json({ success: false, message: 'Failed to delete user' });
+    }
+
+    // From here on the account is gone; clean-up problems are logged, never returned
+    // 3. Photo files
+    await Promise.all([...photoUrls].map((url) => deleteImageFromStorage(url)));
+
+    // 4. Log rows keyed by this user (no database link)
+    const { error: logsError } = await supabase.from('logs').delete().eq('user_id', userId);
+    if (logsError) console.warn('[Account] logs cleanup failed:', logsError.message);
+
+    // 5. Firebase sign-in account (Google sign-in users)
+    const firebaseUid = (user as any).firebase_uid;
+    if (firebaseUid) {
+      try {
+        await admin.auth().deleteUser(String(firebaseUid));
+      } catch (e: any) {
+        if (e?.code !== 'auth/user-not-found') console.warn('[Account] Firebase user cleanup failed:', e?.message);
+      }
+    }
+
+    console.log(`[Account] deleted user=${userId} photos=${photoUrls.size} firebase=${firebaseUid ? 'yes' : 'no'}`);
+    return res.json({ success: true, message: 'Deleted' });
+  } catch (e: any) {
+    console.error('[Account] delete error:', e);
+    return res.status(500).json({ success: false, message: 'Failed to delete user' });
+  }
 });
 
 router.post('/api/user/forgotpassword/', async (_req: Request, res: Response) => {
@@ -2177,12 +2265,18 @@ router.get('/api/trade/api/nearby-users/', requireAuth, async (req: Request, res
     // Get user's existing feedback to filter out already-interacted products
     const { data: existingFeedback } = await supabase
       .from('match_feedback')
-      .select('user_product_id, other_product_id, has_like, has_dislike')
+      .select('user_product_id, other_product_id, has_like, has_dislike, created_at')
       .eq('user_id', userId);
+
+    // Comment #11: a dislike hides the deal for DISLIKE_HIDE_DAYS, then it comes back.
+    // created_at is the time of the latest swipe (each swipe replaces the row).
+    const DISLIKE_HIDE_DAYS = 7;
+    const dislikeCutoff = Date.now() - DISLIKE_HIDE_DAYS * 24 * 60 * 60 * 1000;
 
     // Create sets of interacted product pairs
     const likedPairs = new Set<string>(); // Products user liked (can show again)
-    const dislikedPairs = new Set<string>(); // Products user disliked (don't show)
+    const dislikedPairs = new Set<string>(); // Disliked within the last 7 days (don't show)
+    let expiredDislikes = 0;
     if (existingFeedback) {
       for (const feedback of existingFeedback) {
         const pairKey = `${feedback.user_product_id}-${feedback.other_product_id}`;
@@ -2190,7 +2284,9 @@ router.get('/api/trade/api/nearby-users/', requireAuth, async (req: Request, res
           likedPairs.add(pairKey);
         }
         if (feedback.has_dislike) {
-          dislikedPairs.add(pairKey);
+          const swipedAt = feedback.created_at ? new Date(feedback.created_at).getTime() : 0;
+          if (swipedAt >= dislikeCutoff) dislikedPairs.add(pairKey);
+          else expiredDislikes++;
         }
       }
     }
@@ -2326,8 +2422,7 @@ router.get('/api/trade/api/nearby-users/', requireAuth, async (req: Request, res
       }
     }
 
-    console.log(`Found ${matchingProducts.length} new products, ${alreadyLikedProducts.length} already liked, ${skippedDisliked} disliked for user ${userId}`);
-
+    console.log(`Found ${matchingProducts.length} new products, ${alreadyLikedProducts.length} already liked, ${skippedDisliked} disliked, ${expiredDislikes} dislikes expired for user ${userId}`);
     // Rank most-relevant first: category match, then closeness
     matchingProducts.sort((a, b) =>
       (b.matching_interest_count - a.matching_interest_count));
