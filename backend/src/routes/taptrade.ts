@@ -2290,6 +2290,20 @@ router.get('/api/trade/api/nearby-users/', requireAuth, async (req: Request, res
         }
       }
     }
+          // Comment #9: preferred categories rank the deck (trade preferences; else sign-up interests)
+    const { data: prefCats } = await supabase
+      .from('trade_preference_categories')
+      .select('category_id')
+      .eq('user_id', userId);
+    let preferredCategories = new Set<number>((prefCats ?? []).map((r: any) => Number(r.category_id)));
+    if (preferredCategories.size === 0) {
+      const { data: interestCats } = await supabase
+        .from('user_categories')
+        .select('category_id')
+        .eq('user_id', userId);
+      preferredCategories = new Set<number>((interestCats ?? []).map((r: any) => Number(r.category_id)));
+    }
+    
 
     // Get all other users' products with user location info
     const { data: otherProducts } = await supabase
@@ -2410,6 +2424,12 @@ router.get('/api/trade/api/nearby-users/', requireAuth, async (req: Request, res
             userProduct.category_id && otherProduct.category_id &&
             userProduct.category_id === otherProduct.category_id ? 1 : 0,
 
+          // #9: 2 = their item is in my preferred categories, +1 = same category as my item
+          rank_score:
+            (preferredCategories.has(Number(otherProduct.category_id)) ? 2 : 0) +
+            (userProduct.category_id && userProduct.category_id === otherProduct.category_id ? 1 : 0),
+          distance_km: Math.round(distance * 10) / 10,
+
           already_liked: wasLiked,
         };
 
@@ -2424,8 +2444,10 @@ router.get('/api/trade/api/nearby-users/', requireAuth, async (req: Request, res
 
     console.log(`Found ${matchingProducts.length} new products, ${alreadyLikedProducts.length} already liked, ${skippedDisliked} disliked, ${expiredDislikes} dislikes expired for user ${userId}`);
     // Rank most-relevant first: category match, then closeness
-    matchingProducts.sort((a, b) =>
-      (b.matching_interest_count - a.matching_interest_count));
+    // #9: rank by preference score, then nearest first (same rule for the liked fallback)
+    const byRank = (a: any, b: any) => (b.rank_score - a.rank_score) || (a.distance_km - b.distance_km);
+    matchingProducts.sort(byRank);
+    alreadyLikedProducts.sort(byRank);
 
     return res.json({
       success: true,
