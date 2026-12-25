@@ -1644,6 +1644,28 @@ router.get('/getallproducts/', requireAuth, async (req: Request, res: Response) 
 
   console.log(`Found ${products?.length || 0} products for user ${userId}`);
 
+    // #14: how many different people liked each of my products
+  const productIds = (products || []).map((p: any) => p.id);
+  const likers = new Map<number, Set<string>>();
+  if (productIds.length) {
+    for (let from = 0; ; from += 1000) {        // Supabase returns max 1000 rows per request
+      const { data: likes, error: likesErr } = await supabase
+        .from('match_feedback')
+        .select('user_id, other_product_id')
+        .eq('has_like', true)
+        .in('other_product_id', productIds)
+        .order('id')
+        .range(from, from + 999);
+      if (likesErr || !likes) break;
+      for (const l of likes as any[]) {
+        const pid = Number(l.other_product_id);
+        if (!likers.has(pid)) likers.set(pid, new Set());
+        likers.get(pid)!.add(String(l.user_id));
+      }
+      if (likes.length < 1000) break;
+    }
+  }
+
   // Fetch all categories with both English and Arabic names
   const { data: categories } = await supabase
     .from('categories')
@@ -1674,6 +1696,7 @@ router.get('/getallproducts/', requireAuth, async (req: Request, res: Response) 
       status: product.status || 'active',
       created_at: product.created_at,
       updated_at: product.updated_at,
+      like_count: likers.get(Number(product.id))?.size ?? 0,
     };
   });
 
@@ -2976,6 +2999,100 @@ router.delete('/api/trade/disliked-products/:feedbackId/', requireAuth, async (r
       message: 'Internal server error',
       error: error.message
     });
+  }
+});
+
+// ---------- Ratings (D2: #22, #23) ----------
+const rateBody = z.object({
+  match_id: z.coerce.number().int().positive(),
+  stars: z.coerce.number().int().min(1).max(5),
+});
+
+/** Average (1 decimal) and count of stars a user has received. */
+async function ratingSummary(userId: string): Promise<{ average: number | null; count: number }> {
+  const { data } = await supabase.from('user_ratings').select('stars').eq('rated_id', userId);
+  const stars = (data ?? []).map((r: any) => Number(r.stars));
+  const count = stars.length;
+  const average = count ? Math.round((stars.reduce((a, b) => a + b, 0) / count) * 10) / 10 : null;
+  return { average, count };
+}
+
+/** The match if I'm in it, plus the other user's id. */
+async function myMatch(matchId: number, userId: string) {
+  const { data: match } = await supabase
+    .from('matches')
+    .select('id, user1_id, user2_id, status')
+    .eq('id', matchId)
+    .maybeSingle();
+  if (!match || (match.user1_id !== userId && match.user2_id !== userId)) return null;
+  const otherId = match.user1_id === userId ? match.user2_id : match.user1_id;
+  return { match, otherId: String(otherId) };
+}
+
+// POST /api/ratings/  { match_id, stars }  — rate the other person (only after completion)
+router.post('/api/ratings/', requireAuth, async (req: Request, res: Response) => {
+  const userId = uid(req);
+  const parsed = rateBody.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ success: false, message: 'Invalid rating' });
+  const { match_id, stars } = parsed.data;
+
+  try {
+    const found = await myMatch(match_id, userId);
+    if (!found) return res.status(404).json({ success: false, message: 'Match not found' });
+    if (found.match.status !== 'completed') {
+      return res.status(409).json({ success: false, message: 'You can rate after the trade is completed.' });
+    }
+
+    const { error } = await supabase
+      .from('user_ratings')
+      .upsert(
+        { match_id, rater_id: userId, rated_id: found.otherId, stars, created_at: new Date().toISOString() },
+        { onConflict: 'match_id,rater_id' },
+      );
+    if (error) {
+      console.error('[Ratings] save failed:', error.message);
+      return res.status(500).json({ success: false, message: 'Failed to save rating' });
+    }
+
+    console.log(`[Ratings] match=${match_id} rater=${userId} stars=${stars}`);
+    return res.json({ success: true, message: 'Saved', data: await ratingSummary(found.otherId) });
+  } catch (err: any) {
+    console.error('[Ratings] error:', err?.message);
+    return res.status(500).json({ success: false, message: 'Internal server error' });
+  }
+});
+
+// GET /api/ratings/match/:matchId/  — my stars for this trade + the other person's average
+router.get('/api/ratings/match/:matchId/', requireAuth, async (req: Request, res: Response) => {
+  const userId = uid(req);
+  const matchId = Number(req.params.matchId);
+  if (!matchId) return res.status(400).json({ success: false, message: 'Invalid match' });
+
+  try {
+    const found = await myMatch(matchId, userId);
+    if (!found) return res.status(404).json({ success: false, message: 'Match not found' });
+
+    const { data: mine } = await supabase
+      .from('user_ratings')
+      .select('stars')
+      .eq('match_id', matchId)
+      .eq('rater_id', userId)
+      .maybeSingle();
+
+    const summary = await ratingSummary(found.otherId);
+    return res.json({
+      success: true,
+      message: 'OK',
+      data: {
+        my_stars: mine?.stars ?? null,
+        can_rate: found.match.status === 'completed',
+        other_user_average: summary.average,
+        other_user_count: summary.count,
+      },
+    });
+  } catch (err: any) {
+    console.error('[Ratings] error:', err?.message);
+    return res.status(500).json({ success: false, message: 'Internal server error' });
   }
 });
 
