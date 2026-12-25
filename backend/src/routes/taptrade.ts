@@ -4289,6 +4289,79 @@ router.post('/api/matches/:matchId/messages/', requireAuth, async (req: Request,
 });
 
 /**
+ * D3 (#18): send a photo in a match chat.
+ * multipart: "image" (JPEG/PNG/WebP, max 10 MB). Stored as a message with message_type 'image'
+ * and the public URL in message_text, so the normal messages endpoint returns it.
+ */
+router.post('/api/matches/:matchId/images/', requireAuth, upload.single('image'), async (req: Request, res: Response) => {
+  const userId = uid(req);
+  const matchId = Number(req.params.matchId);
+  const file = (req as any).file as MulterFile | undefined;
+
+  if (!matchId) return res.status(400).json({ success: false, message: 'Invalid match' });
+  if (!file || !['image/jpeg', 'image/png', 'image/webp'].includes(file.mimetype)) {
+    return res.status(400).json({ success: false, message: 'Please send a JPEG, PNG or WebP image.' });
+  }
+
+  try {
+    const { data: match } = await supabase
+      .from('matches')
+      .select('id, user1_id, user2_id')
+      .eq('id', matchId)
+      .maybeSingle();
+    if (!match || (match.user1_id !== userId && match.user2_id !== userId)) {
+      return res.status(404).json({ success: false, message: 'Match not found or access denied' });
+    }
+    const receiverId = String(match.user1_id === userId ? match.user2_id : match.user1_id);
+
+    // Same rule as text messages (B2)
+    const blocked = await blockedUserIds(userId);
+    if (blocked.has(receiverId)) {
+      return res.status(403).json({ success: false, message: "You can't send messages in this chat." });
+    }
+
+    const imageUrl = await uploadImageToStorage(file.buffer, file.mimetype, 'chat');
+
+    const { data: message, error } = await supabase
+      .from('messages')
+      .insert({
+        match_id: matchId,
+        sender_id: userId,
+        receiver_id: receiverId,
+        message_text: imageUrl,
+        message_type: 'image',
+      })
+      .select(`
+        *,
+        sender:sender_id (id, username, first_name, last_name)
+      `)
+      .single();
+
+    if (error) {
+      console.error('[ChatImage] insert failed:', error.message);
+      return res.status(500).json({ success: false, message: 'Failed to send photo' });
+    }
+    console.log(`[ChatImage] match=${matchId} sender=${userId} bytes=${file.size}`);
+
+    // Push, like text messages (body is a label, not the URL)
+    try {
+      const { data: receiver } = await supabase.from('users').select('fcm_token').eq('id', receiverId).maybeSingle();
+      const { data: sender } = await supabase.from('users').select('username').eq('id', userId).maybeSingle();
+      if (receiver?.fcm_token) {
+        await sendMessageNotification(receiver.fcm_token, sender?.username || 'Someone', '📷 Photo', matchId);
+      }
+    } catch (notifError) {
+      console.log('[Push] Failed to send photo notification:', notifError);
+    }
+
+    return res.status(201).json({ success: true, message: 'Photo sent', data: message });
+  } catch (err: any) {
+    console.error('[ChatImage] error:', err?.message);
+    return res.status(500).json({ success: false, message: 'Failed to send photo' });
+  }
+});
+
+/**
  * Mark messages as read in a match
  */
 router.put('/api/matches/:matchId/read/', requireAuth, async (req: Request, res: Response) => {
