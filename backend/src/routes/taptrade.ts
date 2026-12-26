@@ -3923,14 +3923,15 @@ router.get('/api/matches/', requireAuth, async (req: Request, res: Response) => 
       let lastMessage = null;
       const { data: lastMessageData } = await supabase
         .from('messages')
-        .select('message_text')
+        .select('message_text, message_type')
         .eq('match_id', match.id)
         .order('sent_at', { ascending: false })
         .limit(1)
         .maybeSingle();
 
       if (lastMessageData) {
-        lastMessage = lastMessageData.message_text;
+        // #18: photos show as a label in the list, not their URL
+        lastMessage = lastMessageData.message_type === 'image' ? '📷 Photo' : lastMessageData.message_text;
       }
 
       // Look up the trade request that links these two products
