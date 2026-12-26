@@ -110,6 +110,25 @@ async function fetchUserById(userId: string) {
   return { data, error };
 }
 
+// ---------- Firebase ID tokens (Phase E) ----------
+// Old Flutter apps send no Firebase token. LEGACY_AUTH=true (production only, during the switch)
+// keeps them working; without it the server requires a verified token.
+const LEGACY_AUTH = ((globalThis as any).process?.env?.LEGACY_AUTH ?? '') === 'true';
+
+type FirebaseIdentity = { uid: string; email?: string; emailVerified: boolean; phone?: string };
+
+/** Verifies a Firebase ID token; null if it's missing, expired or forged. */
+async function verifyFirebaseToken(idToken?: string | null): Promise<FirebaseIdentity | null> {
+  if (!idToken) return null;
+  try {
+    const t = await admin.auth().verifyIdToken(idToken);
+    return { uid: t.uid, email: t.email, emailVerified: t.email_verified === true, phone: t.phone_number };
+  } catch (e: any) {
+    console.warn('[Auth] invalid Firebase token:', e?.code || e?.message);
+    return null;
+  }
+}
+
 // ---------- Auth / User ----------
 const registerBody = z.object({
   email: z.string().email().optional().or(z.literal('')),
@@ -889,33 +908,45 @@ const socialLoginBody = z.object({
   username: z.string().optional(),
   origin: z.enum(['google', 'apple']),
   uid: z.string().min(1, 'Firebase UID is required'),
+  id_token: z.string().optional(),            // E1: proof of the Google/Apple sign-in
 });
 
 router.post('/api/user/api/social_login_or_register/', async (req: Request, res: Response) => {
   try {
     const parsed = socialLoginBody.safeParse(req.body);
-
     if (!parsed.success) {
       await logger.warning('Invalid social login payload', undefined, { errors: parsed.error.flatten() });
-      return res.status(400).json({
-        success: false,
-        message: 'Invalid payload',
-        errors: parsed.error.flatten()
-      });
+      return res.status(400).json({ success: false, message: 'Invalid payload', errors: parsed.error.flatten() });
     }
 
-    const { email, full_name, username, origin, uid } = parsed.data;
+    const { full_name, username, origin, id_token } = parsed.data;
+    let uid = parsed.data.uid;
+    let email = parsed.data.email;
+    let emailTrusted = false;                   // only a verified token proves the email
 
-    await logger.info(`Social login attempt via ${origin}`, undefined, { email, uid });
+    // E1: identity comes from the verified token, not from the request body
+    if (id_token) {
+      const who = await verifyFirebaseToken(id_token);
+      if (!who) {
+        return res.status(401).json({ success: false, message: 'Sign-in could not be verified. Please try again.' });
+      }
+      uid = who.uid;
+      email = who.email ?? email;
+      emailTrusted = who.emailVerified;
+    } else if (!LEGACY_AUTH) {
+      return res.status(401).json({ success: false, message: 'Please update TapTrade to sign in.' });
+    }
 
-    // Check if user already exists by Firebase UID
-    let { data: existingUser, error: lookupError } = await supabase
+    await logger.info(`Social login attempt via ${origin}`, undefined, { email, uid, verified: !!id_token });
+
+    // Existing user by Firebase UID
+    let { data: existingUser } = await supabase
       .from('users')
       .select('*')
       .eq('firebase_uid', uid)
       .maybeSingle();
 
-    // If not found by UID, try to find by email (for linking accounts)
+    // Same email already registered
     if (!existingUser && email) {
       const { data: userByEmail } = await supabase
         .from('users')
@@ -924,100 +955,81 @@ router.post('/api/user/api/social_login_or_register/', async (req: Request, res:
         .maybeSingle();
 
       if (userByEmail) {
-        // Link existing email account to Firebase UID
+        if (!emailTrusted) {
+          // E1: an unproven email must never open someone else's account
+          return res.status(409).json({
+            success: false,
+            message: 'This email already has a TapTrade account. Please log in with your email and password.',
+          });
+        }
         existingUser = userByEmail;
         await supabase
           .from('users')
           .update({ firebase_uid: uid, social_provider: origin })
           .eq('id', userByEmail.id);
-
         await logger.info('Linked existing account to social login', String(userByEmail.id), { email, origin });
       }
     }
 
     if (existingUser) {
-      // User exists - generate token and return
       const token = signUserToken({ sub: String(existingUser.id), username: existingUser.username || '' });
-
       await logger.success(`Social login successful via ${origin}`, String(existingUser.id), {
         email: existingUser.email,
-        username: existingUser.username
+        username: existingUser.username,
       });
-
       return res.json({
         success: true,
         message: 'Login successful',
         token,
-        data: {
-          id: existingUser.id,
-          access: token,
-          user: existingUser
-        }
+        data: { id: existingUser.id, access: token, user: existingUser },
       });
     }
 
     // New user - create account
     const generatedUsername = username || full_name?.replace(/\s+/g, '_').toLowerCase() || `user_${Date.now()}`;
-
-    // Check if username already exists
     const { data: usernameCheck } = await supabase
       .from('users')
       .select('id')
       .ilike('username', generatedUsername)
       .maybeSingle();
-
     const finalUsername = usernameCheck
       ? `${generatedUsername}_${Math.random().toString(36).substring(2, 7)}`
       : generatedUsername;
 
-    const newUserData: any = {
-      email: email || null,
-      username: finalUsername,
-      full_name: full_name || '',
-      firebase_uid: uid,
-      social_provider: origin,
-      is_profile_completed: false,
-      // No password_hash for social login users
-    };
-
     const { data: newUser, error: createError } = await supabase
       .from('users')
-      .insert(newUserData)
+      .insert({
+        email: email || null,
+        username: finalUsername,
+        full_name: full_name || '',
+        firebase_uid: uid,
+        social_provider: origin,
+        is_profile_completed: false,
+        email_verified: emailTrusted,
+      })
       .select('*')
       .single();
 
     if (createError || !newUser) {
       await logger.error('Failed to create social user', undefined, { error: createError?.message, email });
-      return res.status(500).json({
-        success: false,
-        message: 'Failed to create account. Please try again.'
-      });
+      return res.status(500).json({ success: false, message: 'Failed to create account. Please try again.' });
     }
 
     const token = signUserToken({ sub: String(newUser.id), username: newUser.username });
-
     await logger.success(`New social user created via ${origin}`, String(newUser.id), {
       email: newUser.email,
-      username: newUser.username
+      username: newUser.username,
     });
 
     return res.status(201).json({
       success: true,
       message: 'Account created successfully',
       token,
-      data: {
-        id: newUser.id,
-        access: token,
-        user: newUser
-      }
+      data: { id: newUser.id, access: token, user: newUser },
     });
-
   } catch (error: any) {
     await logger.error('Social login failed', undefined, { error: error?.message });
-    return res.status(500).json({
-      success: false,
-      message: 'Authentication failed. Please try again.'
-    });
+    return res.status(500).json({ success: false, message: 'Authentication failed. Please try again.' });
   }
 });
 
