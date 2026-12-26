@@ -139,13 +139,28 @@ const registerBody = z.object({
   full_name: z.string().optional().or(z.literal('')),
   phone_verified: z.boolean().optional(),
   email_verified: z.boolean().optional(),
+  id_token: z.string().optional()
 });
 
 router.post('/api/user/register/', async (req: Request, res: Response) => {
   const parsed = registerBody.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ success: false, message: 'Invalid payload', errors: parsed.error.flatten() });
 
-  let { email, username, password, contact, country_code, full_name, phone_verified, email_verified } = parsed.data;
+  let { email, username, password, contact, country_code, full_name, phone_verified, email_verified, id_token } = parsed.data;
+
+  // E1b: the phone must be proven by a Firebase phone token (old apps only while LEGACY_AUTH=true)
+  let verifiedPhoneDigits: string | null = null;
+  if (id_token) {
+    const who = await verifyFirebaseToken(id_token);
+    if (!who?.phone) {
+      return res.status(400).json({ success: false, message: 'Phone verification expired. Please verify your phone again.' });
+    }
+    verifiedPhoneDigits = who.phone.replace(/\D/g, '');
+    phone_verified = true;
+    email_verified = false;                      // email isn't verified in this flow
+  } else if (!LEGACY_AUTH) {
+    return res.status(400).json({ success: false, message: 'Please update TapTrade to create an account.' });
+  }
 
   // Require phone verification for new registration flow
   if (!phone_verified) {
@@ -183,6 +198,10 @@ router.post('/api/user/register/', async (req: Request, res: Response) => {
         message: 'This phone number is already registered. Please use a different number or login.',
       });
     }
+  }
+
+    if (verifiedPhoneDigits && verifiedPhoneDigits !== `${country_code || '966'}${contact}`) {
+    return res.status(400).json({ success: false, message: 'The verified phone number does not match.' });
   }
 
 
@@ -1055,8 +1074,9 @@ router.post('/api/user/updateProfile/', requireAuth, upload.single('image'), asy
     'email', 'username', 'contact', 'country_code', 'full_name', 'address',
     'longitude', 'latitude', 'dob', 'gender', 'is_profile_completed',
     'fcm_token', // For push notifications
-    'phone_verified', 'email_verified', // Verification status
   ];
+  // E1b: verification flags are set by the server; old apps may still send them while LEGACY_AUTH=true
+  if (LEGACY_AUTH) allowed.push('phone_verified', 'email_verified');
   for (const k of allowed) {
     if (typeof body[k] !== 'undefined') update[k] = body[k];
   }
@@ -1071,6 +1091,29 @@ router.post('/api/user/updateProfile/', requireAuth, upload.single('image'), asy
       update.contact = digitsOnly.substring(digitsOnly.length - 9);
       console.log(`[Profile Update] Parsed phone: country_code: ${update.country_code}, contact: ${update.contact}`);
     }
+  }
+
+    // E1b: a Firebase phone token proves the number; it becomes the saved contact
+  if (body.id_token) {
+    const who = await verifyFirebaseToken(String(body.id_token));
+    const digits = who?.phone?.replace(/\D/g, '');
+    if (!digits || digits.length <= 9) {
+      return res.status(400).json({ success: false, message: 'Phone verification expired. Please verify your phone again.' });
+    }
+    update.country_code = digits.substring(0, digits.length - 9);
+    update.contact = digits.substring(digits.length - 9);
+    update.phone_verified = true;
+  } else if (!LEGACY_AUTH && typeof update.contact !== 'undefined') {
+    // A different number is unverified until proven (same number: keep the current status)
+    const { data: current } = await supabase
+      .from('users')
+      .select('contact, country_code')
+      .eq('id', userId)
+      .maybeSingle();
+    const sameNumber =
+      String(update.contact ?? '') === String(current?.contact ?? '') &&
+      String(update.country_code ?? current?.country_code ?? '') === String(current?.country_code ?? '');
+    if (!sameNumber) update.phone_verified = false;
   }
 
   // Check if phone number already exists for a different user
