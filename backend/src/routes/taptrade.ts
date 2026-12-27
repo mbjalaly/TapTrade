@@ -129,6 +129,13 @@ async function verifyFirebaseToken(idToken?: string | null): Promise<FirebaseIde
   }
 }
 
+/** E2: never send the password hash to the app; say whether a password exists instead. */
+function publicUser(user: any) {
+  if (!user) return user;
+  const { password_hash, ...rest } = user;
+  return { ...rest, has_password: !!password_hash };
+}
+
 // ---------- Auth / User ----------
 const registerBody = z.object({
   email: z.string().email().optional().or(z.literal('')),
@@ -261,7 +268,7 @@ router.post('/api/user/register/', async (req: Request, res: Response) => {
 
   const token = signUserToken({ sub: String(user.id), username: user.username });
   await logger.success('New user registered', String(user.id), { username: user.username });
-  return res.status(201).json({ success: true, message: 'Registered', token, data: user });
+  return res.status(201).json({ success: true, message: 'Registered', token, data: publicUser(user) });
 });
 
 // ---------- Email OTP System ----------
@@ -908,7 +915,16 @@ router.post('/api/user/login/', async (req: Request, res: Response) => {
     return res.status(401).json({ success: false, message: 'Email or password is incorrect' });
   }
 
+  // E2: Google/Apple accounts without a password get a hint instead of "incorrect password"
+  if (!(user as any).password_hash && (user as any).social_provider) {
+    const provider = (user as any).social_provider === 'apple' ? 'Apple' : 'Google';
+    return res.status(401).json({
+      success: false,
+      message: `This account uses ${provider} sign-in. Sign in with ${provider}, then set a password in Profile.`,
+    });
+  }
   const okPass = bcrypt.compareSync(password, String((user as any).password_hash || ''));
+
   if (!okPass) {
     await logger.warning('Login failed - invalid password', String(user.id), { username: user.username });
     // Return same generic message for security
@@ -917,7 +933,7 @@ router.post('/api/user/login/', async (req: Request, res: Response) => {
 
   const token = signUserToken({ sub: String(user.id), username: user.username });
   await logger.success('User logged in successfully', String(user.id), { username: user.username });
-  return res.json({ success: true, message: 'Logged in', token, data: user });
+  return res.json({ success: true, message: 'Logged in', token, data: publicUser(user) });
 });
 
 // Social login/register for Google and Apple Sign-In
@@ -1000,7 +1016,7 @@ router.post('/api/user/api/social_login_or_register/', async (req: Request, res:
         success: true,
         message: 'Login successful',
         token,
-        data: { id: existingUser.id, access: token, user: existingUser },
+        data: { id: existingUser.id, access: token, user: publicUser(existingUser) },
       });
     }
 
@@ -1044,7 +1060,7 @@ router.post('/api/user/api/social_login_or_register/', async (req: Request, res:
       success: true,
       message: 'Account created successfully',
       token,
-      data: { id: newUser.id, access: token, user: newUser },
+      data: { id: newUser.id, access: token, user: publicUser(newUser) },
     });
   } catch (error: any) {
     await logger.error('Social login failed', undefined, { error: error?.message });
@@ -1060,8 +1076,57 @@ router.get('/api/user/me/', requireAuth, async (req: Request, res: Response) => 
   const userId = uid(req);
   const { data: user, error } = await fetchUserById(userId);
   if (error || !user) return res.status(404).json({ success: false, message: 'User not found' });
-  return res.json(ok('OK', user));
+  return res.json(ok('OK', publicUser(user)));
 });
+
+// E2 (#2): set a password (Google/Apple users) or change it (needs the current one)
+const setPasswordBody = z.object({
+  password: z.string().min(8).regex(/[A-Z]/).regex(/[a-z]/).regex(/[0-9]/),
+  current_password: z.string().optional(),
+});
+
+router.post('/api/user/set-password/', requireAuth, async (req: Request, res: Response) => {
+  const userId = uid(req);
+  const parsed = setPasswordBody.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({
+      success: false,
+      message: 'Password must be at least 8 characters with an uppercase letter, a lowercase letter and a number.',
+    });
+  }
+  const { password, current_password } = parsed.data;
+
+  try {
+    const { data: user } = await supabase
+      .from('users')
+      .select('id, password_hash')
+      .eq('id', userId)
+      .maybeSingle();
+    if (!user) return res.status(404).json({ success: false, message: 'User not found' });
+
+    // Changing an existing password requires the current one
+    if (user.password_hash) {
+      if (!current_password || !bcrypt.compareSync(current_password, String(user.password_hash))) {
+        return res.status(401).json({ success: false, message: 'Current password is incorrect.' });
+      }
+    }
+
+    const { error } = await supabase
+      .from('users')
+      .update({ password_hash: bcrypt.hashSync(password, 10) })
+      .eq('id', userId);
+    if (error) {
+      await logger.error('Failed to set password', userId, { error: error.message });
+      return res.status(500).json({ success: false, message: 'Failed to save password' });
+    }
+
+    await logger.success(user.password_hash ? 'Password changed' : 'Password set', userId);
+    return res.json({ success: true, message: 'Password saved', data: { has_password: true } });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, message: 'Internal server error' });
+  }
+});
+
 
 router.post('/api/user/updateProfile/', requireAuth, upload.single('image'), async (req: Request, res: Response) => {
   const userId = uid(req);
@@ -1153,7 +1218,7 @@ router.post('/api/user/updateProfile/', requireAuth, upload.single('image'), asy
     console.error('Update profile error:', error);
     return res.status(500).json({ success: false, message: 'Failed to update profile', error });
   }
-  return res.json(ok('Profile updated', user));
+  return res.json(ok('Profile updated', publicUser(user)));
 });
 
 router.get('/api/user/check-user/', async (req: Request, res: Response) => {
