@@ -2511,13 +2511,20 @@ router.get('/api/trade/api/nearby-users/', requireAuth, async (req: Request, res
       .eq('status', 'active')
       .gt('quantity', 0);
 
-    if (!userProducts || userProducts.length === 0) {
+    // F1 (#16): a user with no products can ask for a demo deck (new app sends ?demo=true).
+    // Their side of each pair is a placeholder; demo swipes are never saved by the app.
+    const demo = req.query.demo === 'true' && (!userProducts || userProducts.length === 0);
+    if (!demo && (!userProducts || userProducts.length === 0)) {
       return res.json({
         success: true,
         message: 'No products found',
         matching_products: [],
       });
     }
+    const myProducts: any[] = demo
+      ? [{ id: -1, title: '', description: '', min_price: 0, max_price: 0, quantity: 1,
+           image: '', images: [], product_condition: '', status: 'active', category_id: null, user_id: userId }]
+      : (userProducts as any[]);
 
     // Get user's existing feedback to filter out already-interacted products
     const { data: existingFeedback } = await supabase
@@ -2597,7 +2604,7 @@ router.get('/api/trade/api/nearby-users/', requireAuth, async (req: Request, res
     const alreadyLikedProducts: any[] = []; // Products user already liked (for fallback)
     let skippedDisliked = 0;
 
-    for (const userProduct of userProducts) {
+    for (const userProduct of myProducts) {
       for (const otherProduct of otherProducts) {
                 if (blocked.has(String((otherProduct as any).user_id))) continue;
         const otherUser = (otherProduct as any).users;
@@ -2705,6 +2712,7 @@ router.get('/api/trade/api/nearby-users/', requireAuth, async (req: Request, res
     const byRank = (a: any, b: any) => (b.rank_score - a.rank_score) || (a.distance_km - b.distance_km);
     matchingProducts.sort(byRank);
     alreadyLikedProducts.sort(byRank);
+    if (demo) matchingProducts.splice(20);
 
     return res.json({
       success: true,
@@ -2713,6 +2721,7 @@ router.get('/api/trade/api/nearby-users/', requireAuth, async (req: Request, res
       already_liked_products: alreadyLikedProducts, // Send liked products separately for fallback
       total_nearby: matchingProducts.length + alreadyLikedProducts.length,
       skipped_disliked: skippedDisliked,
+      is_demo: demo,
     });
   } catch (error) {
     console.error('Error fetching nearby users:', error);
