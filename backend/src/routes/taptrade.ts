@@ -1020,6 +1020,13 @@ router.post('/api/user/api/social_login_or_register/', async (req: Request, res:
       });
     }
 
+        if (id_token) {
+      return res.json({
+        success: true,
+        needs_phone: true,
+        message: 'Verify your phone number to finish signing in.',
+      });
+    }
     // New user - create account
     const generatedUsername = username || full_name?.replace(/\s+/g, '_').toLowerCase() || `user_${Date.now()}`;
     const { data: usernameCheck } = await supabase
@@ -1068,6 +1075,114 @@ router.post('/api/user/api/social_login_or_register/', async (req: Request, res:
   }
 });
 
+// E3 (#3): finish a new Google/Apple sign-in with a verified phone.
+// Phone already has an account: link the social identity to it. Otherwise: create the account.
+const socialCompleteBody = z.object({
+  origin: z.enum(['google', 'apple']),
+  id_token: z.string().min(1),          // Firebase token from Google/Apple sign-in
+  phone_id_token: z.string().min(1),    // Firebase token from the phone OTP
+  full_name: z.string().optional(),
+  username: z.string().optional(),
+});
+
+function socialLoginReply(res: Response, status: number, user: any, message: string) {
+  const token = signUserToken({ sub: String(user.id), username: user.username || '' });
+  return res.status(status).json({
+    success: true,
+    message,
+    token,
+    data: { id: user.id, access: token, user: publicUser(user) },
+  });
+}
+
+router.post('/api/user/social/complete/', async (req: Request, res: Response) => {
+  const parsed = socialCompleteBody.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ success: false, message: 'Invalid payload' });
+  const { origin, id_token, phone_id_token, full_name, username } = parsed.data;
+
+  try {
+    const social = await verifyFirebaseToken(id_token);
+    if (!social) {
+      return res.status(401).json({ success: false, message: 'Sign-in could not be verified. Please try again.' });
+    }
+    const phone = await verifyFirebaseToken(phone_id_token);
+    const digits = phone?.phone?.replace(/\D/g, '');
+    if (!digits || digits.length <= 9) {
+      return res.status(400).json({ success: false, message: 'Phone verification expired. Please verify your phone again.' });
+    }
+    const country_code = digits.substring(0, digits.length - 9);
+    const contact = digits.substring(digits.length - 9);
+
+    // Already linked (e.g. a retry): just log in
+    const { data: byUid } = await supabase.from('users').select('*').eq('firebase_uid', social.uid).maybeSingle();
+    if (byUid) return socialLoginReply(res, 200, byUid, 'Login successful');
+
+    // The phone already has an account: link it
+    const { data: byPhone } = await supabase
+      .from('users')
+      .select('*')
+      .eq('contact', contact)
+      .eq('country_code', country_code)
+      .maybeSingle();
+
+    if (byPhone) {
+      if (byPhone.firebase_uid && byPhone.firebase_uid !== social.uid) {
+        return res.status(409).json({
+          success: false,
+          message: 'This phone number is already linked to another Google or Apple account. Please sign in with that account, or with your password.',
+        });
+      }
+      const { data: linked, error: linkErr } = await supabase
+        .from('users')
+        .update({
+          firebase_uid: social.uid,
+          social_provider: origin,
+          phone_verified: true,
+          ...(byPhone.email ? {} : { email: social.email ?? null }),
+        })
+        .eq('id', byPhone.id)
+        .select('*')
+        .single();
+      if (linkErr || !linked) {
+        return res.status(500).json({ success: false, message: 'Failed to link your account. Please try again.' });
+      }
+      await logger.success(`Linked ${origin} sign-in to existing account by phone`, String(linked.id));
+      return socialLoginReply(res, 200, linked, 'Login successful');
+    }
+
+    // New phone: create the account
+    const base = username || full_name?.replace(/\s+/g, '_').toLowerCase() || `user_${Date.now()}`;
+    const { data: taken } = await supabase.from('users').select('id').ilike('username', base).maybeSingle();
+    const finalUsername = taken ? `${base}_${Math.random().toString(36).substring(2, 7)}` : base;
+
+    const { data: newUser, error: createErr } = await supabase
+      .from('users')
+      .insert({
+        email: social.email || null,
+        username: finalUsername,
+        full_name: full_name || '',
+        firebase_uid: social.uid,
+        social_provider: origin,
+        contact,
+        country_code,
+        phone_verified: true,
+        email_verified: social.emailVerified,
+        is_profile_completed: false,
+      })
+      .select('*')
+      .single();
+    if (createErr || !newUser) {
+      await logger.error('Failed to create social user (E3)', undefined, { error: createErr?.message });
+      return res.status(500).json({ success: false, message: 'Failed to create account. Please try again.' });
+    }
+    await logger.success(`New ${origin} user created with verified phone`, String(newUser.id));
+    return socialLoginReply(res, 201, newUser, 'Account created successfully');
+  } catch (err: any) {
+    await logger.error('Social complete failed', undefined, { error: err?.message });
+    return res.status(500).json({ success: false, message: 'Authentication failed. Please try again.' });
+  }
+});
+
 router.post('/api/user/account/activation/', async (_req: Request, res: Response) => {
   return res.json({ success: true, message: 'Activated' });
 });
@@ -1107,8 +1222,7 @@ router.post('/api/user/set-password/', requireAuth, async (req: Request, res: Re
     // Changing an existing password requires the current one
     if (user.password_hash) {
       if (!current_password || !bcrypt.compareSync(current_password, String(user.password_hash))) {
-        return res.status(401).json({ success: false, message: 'Current password is incorrect.' });
-      }
+        return res.status(400).json({ success: false, message: 'Current password is incorrect.' });      }
     }
 
     const { error } = await supabase
